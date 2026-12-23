@@ -1,0 +1,110 @@
+#!/bin/sh
+# Pre-commit hook: require clean formatting and clippy before committing.
+#
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+#
+# Check-only: this hook never runs `cargo fmt` or `cargo clippy --fix`.
+# It fails closed (exits non-zero) if the Rust toolchain is missing,
+# so a commit cannot slip through on a machine without cargo/clippy/rustfmt.
+#
+# Scope: both checks run against the whole working tree and against
+# the staged snapshot (exported to a temporary directory). The working
+# tree check catches untracked files and unstaged changes; the staged
+# snapshot check catches staged changes that were later fixed in the
+# working tree without re-staging, and staged deletions masked by a
+# copy left in the working tree. After fixing a failure, re-stage the
+# changed files before committing.
+
+set -eu
+
+top_dir="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+    echo "pre-commit: error: could not locate the repository top level." >&2
+    exit 1
+}
+if ! cd "$top_dir"; then
+    echo "pre-commit: error: could not change directory to '$top_dir'." >&2
+    exit 1
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: error: 'cargo' not found on PATH. Install the Rust toolchain and retry." >&2
+    exit 1
+fi
+
+# fmt and clippy are cargo subcommands, not standalone binaries: probe
+# them through cargo, as the checks below invoke them.
+if ! cargo fmt --version >/dev/null 2>&1; then
+    echo "pre-commit: error: 'cargo fmt' is not available. Install the Rust toolchain (with the rustfmt component) and retry." >&2
+    exit 1
+fi
+if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "pre-commit: error: 'cargo clippy' is not available. Install the Rust toolchain (with the clippy component) and retry." >&2
+    exit 1
+fi
+
+check_tree() {
+    if ! cargo fmt --check; then
+        echo "pre-commit: error: formatting check failed in $1. Run 'cargo fmt', re-stage, and retry." >&2
+        return 1
+    fi
+    if ! cargo clippy --all-targets -- -D warnings; then
+        echo "pre-commit: error: clippy failed in $1 (warnings are errors). Fix the lints, re-stage, and retry." >&2
+        return 1
+    fi
+}
+
+# Working tree first (also catches untracked files and unstaged changes).
+if ! check_tree "the working tree"; then
+    exit 1
+fi
+
+# Staged snapshot: export the index and check it too, so the commit is
+# gated on exactly what it will record, not only on the working tree.
+# (Skipping this when the trees happen to match would miss staged
+# deletions masked by untracked copies, which `git diff` cannot see.)
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/batterybar-pre-commit.XXXXXX")" || {
+    echo "pre-commit: error: could not create a temporary directory." >&2
+    exit 1
+}
+trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+
+if ! git checkout-index -a -f --prefix="$tmp_dir/"; then
+    echo "pre-commit: error: could not export the staged snapshot." >&2
+    exit 1
+fi
+
+# Configuration that lives only in the working tree (untracked or
+# gitignored) influences the check above but is not in the index;
+# copy it into the export so both checks see the same settings.
+for cfg in rustfmt.toml .rustfmt.toml; do
+    if [ -f "$top_dir/$cfg" ] && [ ! -f "$tmp_dir/$cfg" ]; then
+        cp "$top_dir/$cfg" "$tmp_dir/$cfg"
+    fi
+done
+if [ -f "$top_dir/.cargo/config.toml" ] && [ ! -f "$tmp_dir/.cargo/config.toml" ]; then
+    mkdir -p "$tmp_dir/.cargo"
+    cp "$top_dir/.cargo/config.toml" "$tmp_dir/.cargo/config.toml"
+fi
+
+# Share one target directory between both checks, so dependency builds
+# are reused and the snapshot check does not rebuild from scratch.
+# Absolutize first: a relative value would otherwise resolve against
+# the temporary directory after the `cd` below.
+case "${CARGO_TARGET_DIR:-}" in
+    /*) ;;
+    "") CARGO_TARGET_DIR="$top_dir/target" ;;
+    *) CARGO_TARGET_DIR="$top_dir/$CARGO_TARGET_DIR" ;;
+esac
+export CARGO_TARGET_DIR
+
+if ! cd "$tmp_dir"; then
+    echo "pre-commit: error: could not change directory to '$tmp_dir'." >&2
+    exit 1
+fi
+
+if ! check_tree "the staged snapshot"; then
+    exit 1
+fi
+
+exit 0
