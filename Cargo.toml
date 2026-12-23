@@ -1,0 +1,11 @@
+[package]
+name = "batterybar"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7"
+serde = { version = "1.0", features = ["derive"] }
+smithay-client-toolkit = "0.20"
+toml = "0.9"
+wayland-client = "0.31"
