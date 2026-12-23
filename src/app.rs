@@ -210,7 +210,12 @@ impl App {
         );
         layer.set_anchor(self.anchor());
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_exclusive_zone(0);
+        // Exclusive zone -1 (DontCare) places the surface against the
+        // full output rect, ignoring space reserved by other layer
+        // surfaces (e.g. Cosmic's panel). Zone 0 would position the
+        // bar below the panel's exclusive zone instead of at y=0.
+        // It still reserves no space for underlying windows.
+        layer.set_exclusive_zone(-1);
         layer.set_size(logical_width, self.config.height);
         let _ = <LayerSurface as WaylandSurface>::set_buffer_scale(&layer, scale);
         // Initial commit with no buffer triggers the first `configure`.
