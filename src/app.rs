@@ -6,6 +6,7 @@
 //! software `shm` slot pool; no GPU is involved.
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -35,9 +36,6 @@ use crate::render;
 
 /// How often the battery is re-read.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Sleep granularity while waiting for the next poll or Wayland event.
-const LOOP_TICK: Duration = Duration::from_millis(100);
 
 /// A layer surface for one output, plus its last compositor geometry.
 struct Bar {
@@ -71,8 +69,18 @@ struct App {
 /// Returns an error (reported by `main`) when no Wayland display is
 /// available or a required protocol is missing.
 pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "batterybar: starting: position={}, height={}px, battery_path={}",
+        config.position,
+        config.height,
+        config.battery_path.as_deref().map_or_else(
+            || "(auto-detect)".to_owned(),
+            |path| path.display().to_string()
+        )
+    );
     let conn = Connection::connect_to_env()
         .map_err(|err| format!("cannot connect to Wayland display: {err}"))?;
+    eprintln!("batterybar: connected to Wayland display");
     let (globals, mut event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
 
@@ -83,6 +91,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let shm = Shm::bind(&globals, &qh).map_err(|_| "wl_shm is not available")?;
 
     let pool = SlotPool::new(1024 * 16 * 4, &shm).map_err(|err| format!("shm pool: {err}"))?;
+    eprintln!("batterybar: bound wl_compositor, zwlr_layer_shell_v1 and wl_shm");
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -100,22 +109,41 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     // Populate OutputState, then create a bar for every known output.
     event_queue.roundtrip(&mut app)?;
     let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
+    eprintln!("batterybar: found {} output(s)", outputs.len());
     for output in outputs {
         app.create_bar(&qh, output);
     }
 
     let mut had_bars = false;
     loop {
-        event_queue.dispatch_pending(&mut app)?;
+        // `dispatch_pending` alone never reads the Wayland socket, so
+        // `configure` events would never arrive. Poll the socket fd
+        // until the next battery poll, then read and dispatch.
+        event_queue.flush()?;
+        let timeout = app.next_poll.saturating_duration_since(Instant::now());
+        if let Some(guard) = event_queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) };
+            if ready > 0 {
+                guard.read()?;
+            }
+            // On timeout the guard is dropped, cancelling the read.
+        } else {
+            event_queue.dispatch_pending(&mut app)?;
+        }
         had_bars |= !app.bars.is_empty();
         if had_bars && app.bars.is_empty() {
+            eprintln!("batterybar: all outputs gone, exiting");
             break Ok(());
         }
         if Instant::now() >= app.next_poll {
             app.poll_battery();
             app.next_poll = Instant::now() + POLL_INTERVAL;
         }
-        std::thread::sleep(LOOP_TICK);
     }
 }
 
@@ -163,6 +191,15 @@ impl App {
             Some("batterybar"),
             Some(&output),
         );
+        let anchor_name = match self.anchor() {
+            Anchor::TOP => "top",
+            Anchor::BOTTOM => "bottom",
+            _ => "unknown",
+        };
+        eprintln!(
+            "batterybar: creating overlay bar: {logical_width}x{} @ scale {scale}, anchor {anchor_name}",
+            self.config.height
+        );
         layer.set_anchor(self.anchor());
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(0);
@@ -187,10 +224,23 @@ impl App {
     fn poll_battery(&mut self) {
         match battery::read_percentage_auto(self.config.battery_path.as_deref()) {
             Ok(percentage) => {
-                if render::needs_redraw(self.last_percentage, percentage)
-                    && self.draw_all(percentage)
-                {
-                    self.last_percentage = Some(percentage);
+                if render::needs_redraw(self.last_percentage, percentage) {
+                    eprintln!(
+                        "batterybar: battery {} = {percentage}%",
+                        battery::resolve_path(
+                            self.config.battery_path.as_deref(),
+                            std::path::Path::new(battery::SYSFS_ROOT)
+                        )
+                        .map_or_else(
+                            |_| "(unknown)".to_owned(),
+                            |path| path.display().to_string()
+                        )
+                    );
+                    if self.draw_all(percentage) {
+                        self.last_percentage = Some(percentage);
+                    } else {
+                        eprintln!("batterybar: warning: draw failed, will retry");
+                    }
                 }
             }
             Err(err) => {
@@ -238,6 +288,7 @@ impl App {
             return false;
         };
         render::draw(canvas, width, height, stride, percentage);
+        eprintln!("batterybar: drew bar {width}x{height} at {percentage}%");
         bar.layer
             .wl_surface()
             .damage_buffer(0, 0, width as i32, height as i32);
@@ -372,12 +423,14 @@ impl OutputHandler for App {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
+        eprintln!("batterybar: output destroyed");
         self.bars.remove(&output);
     }
 }
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        eprintln!("batterybar: layer surface closed");
         self.bars
             .retain(|_, bar| bar.layer.wl_surface() != layer.wl_surface());
     }
@@ -406,6 +459,10 @@ impl LayerShellHandler for App {
         // requested size, so adopting new_size.1 would only undo that.
         bar.logical_height = self.config.height;
         bar.configured = true;
+        eprintln!(
+            "batterybar: configure received: {}x{} @ scale {}",
+            bar.logical_width, bar.logical_height, bar.scale
+        );
         if let Some(percentage) = self.last_percentage {
             Self::draw_bar(&mut self.pool, bar, percentage);
         }

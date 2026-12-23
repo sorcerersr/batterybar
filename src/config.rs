@@ -4,6 +4,7 @@
 //! (falling back to `~/.config/batterybar/config.toml`) and is created
 //! with defaults on first run. Changes take effect only after a restart.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -114,6 +115,15 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         return Err("height must be greater than zero".to_owned());
     }
     Ok(config)
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Top => f.write_str("top"),
+            Self::Bottom => f.write_str("bottom"),
+        }
+    }
 }
 
 #[cfg(test)]
