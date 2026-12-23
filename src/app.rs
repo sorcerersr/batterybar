@@ -129,11 +129,19 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             };
             let ready = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) };
             if ready > 0 {
-                guard.read()?;
+                // `read()` only reads the socket into the pending
+                // queue; handlers run in the `dispatch_pending` below.
+                // A WouldBlock race (fd went quiet) is harmless: the
+                // next loop iteration retries the read.
+                if let Err(err) = guard.read() {
+                    eprintln!("batterybar: warning: socket read failed: {err}");
+                }
             }
             // On timeout the guard is dropped, cancelling the read.
-        } else {
-            event_queue.dispatch_pending(&mut app)?;
+        }
+        let dispatched = event_queue.dispatch_pending(&mut app)?;
+        if dispatched > 0 {
+            eprintln!("batterybar: dispatched {dispatched} event(s)");
         }
         had_bars |= !app.bars.is_empty();
         if had_bars && app.bars.is_empty() {
