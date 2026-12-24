@@ -25,7 +25,7 @@ BatteryBar creates the default config on first run.
 Config: `$XDG_CONFIG_HOME/batterybar/config.toml` (created with defaults on first run). Changes require a restart.
 
 ```toml
-position = "top"
+position = "top"  # "top" or "bottom"
 height = 4
 # battery_path = "/sys/class/power_supply/BAT0/capacity"
 ```
