@@ -6,6 +6,7 @@
 //! software `shm` slot pool; no GPU is involved.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     Connection, QueueHandle,
+    backend::WaylandError,
     globals::registry_queue_init,
     protocol::{wl_output, wl_shm, wl_surface},
 };
@@ -36,6 +38,15 @@ use crate::render;
 
 /// How often the battery is re-read.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// True only for a benign `WouldBlock` (`EAGAIN`) socket-read error.
+///
+/// The Wayland socket is non-blocking, so `read()` reports
+/// `WouldBlock` when no events are available. Every other error is
+/// real and must be warned about by the caller.
+fn is_benign_socket_read_error(err: &WaylandError) -> bool {
+    matches!(err, WaylandError::Io(e) if e.kind() == ErrorKind::WouldBlock)
+}
 
 /// A layer surface for one output, plus its last compositor geometry.
 struct Bar {
@@ -128,12 +139,16 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 revents: 0,
             };
             let ready = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) };
-            if ready > 0 {
+            if ready > 0 && pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                 // `read()` only reads the socket into the pending
                 // queue; handlers run in the `dispatch_pending` below.
-                // A WouldBlock race (fd went quiet) is harmless: the
-                // next loop iteration retries the read.
-                if let Err(err) = guard.read() {
+                // `POLLERR`/`POLLHUP` still attempt a read so their
+                // errors surface, instead of spinning on a hung-up
+                // fd. A `WouldBlock` error means the fd went quiet;
+                // it is benign and silently retried next iteration.
+                if let Err(err) = guard.read()
+                    && !is_benign_socket_read_error(&err)
+                {
                     eprintln!("batterybar: warning: socket read failed: {err}");
                 }
             }
@@ -499,4 +514,32 @@ impl ProvidesRegistryState for App {
         &mut self.registry_state
     }
     registry_handlers![OutputState];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_benign_socket_read_error_would_block() {
+        let err = WaylandError::Io(std::io::Error::new(ErrorKind::WouldBlock, "no events"));
+        assert!(is_benign_socket_read_error(&err));
+    }
+
+    #[test]
+    fn is_benign_socket_read_error_other_io() {
+        let err = WaylandError::Io(std::io::Error::new(ErrorKind::BrokenPipe, "gone"));
+        assert!(!is_benign_socket_read_error(&err));
+    }
+
+    #[test]
+    fn is_benign_socket_read_error_protocol() {
+        let err = WaylandError::Protocol(wayland_client::backend::protocol::ProtocolError {
+            code: 0,
+            object_id: 0,
+            object_interface: String::new(),
+            message: String::new(),
+        });
+        assert!(!is_benign_socket_read_error(&err));
+    }
 }
