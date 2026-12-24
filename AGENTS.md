@@ -26,7 +26,7 @@ Rust, edition 2024. Package manager is `cargo`. Single binary crate; dependencie
 ## Git
 
 - Conventional Commits (e.g. `feat: …`, `fix: …`).
-- Branch off `main` as `feature/<slug>` or `fix/<slug>`; no direct commits to `main`.
+- Work on the currently checked-out branch. Do not create, switch, or delete branches unless explicitly instructed.
 
 ## Git hooks
 
