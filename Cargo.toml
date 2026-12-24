@@ -8,6 +8,6 @@ license = "MIT"
 dirs = "7"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
-smithay-client-toolkit = "0.20"
+smithay-client-toolkit = "0.21"
 toml = "1.2"
 wayland-client = "0.31"
