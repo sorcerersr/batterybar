@@ -4,6 +4,14 @@ BatteryBar is a thin battery-percentage bar that stays visible over fullscreen a
 
 ## Installation
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/sorcerersr/batterybar/main/install.sh | sh
+```
+
+Requires Linux `x86_64`, plus `curl` and `sha256sum`. The script downloads the latest release and installs it to `$INSTALL_DIR` if set, else `$XDG_BIN_HOME`, else `~/.local/bin`. The one-liner fetches `install.sh` from the `main` branch over HTTPS and runs it immediately — the script itself has no hash or signature check; its integrity rests on the HTTPS connection.
+
+### From source
+
 Source-only; requires a Rust toolchain.
 
 ```sh
